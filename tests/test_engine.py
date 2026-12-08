@@ -1634,3 +1634,57 @@ def test_a_flat_price_list_stays_hourly_on_the_days_the_clock_changes():
         assert all((b - a) == timedelta(hours=1) for a, b in zip(starts, starts[1:]))        # exactly hourly, real time
         assert all(t.astimezone(TZ).minute == 0 for t, _ in slots)                           # never 00:57 or 01:55
         assert [t.astimezone(TZ).hour for t, _ in slots][:4] == ([0, 1, 3, 4] if hours == 23 else [0, 1, 2, 2 if hours == 25 else 3])
+
+
+# ---------------------------------------------------------------- v2.18.5
+def _warm_run_inputs(t, freq, room=21.8):
+    # day program (setpoint 21.0): a room of 21.8 is "too warm", so the controller wants to coast
+    return _inp(t, room=room, freq=freq, power_w=900.0 if freq else 0.0, settings={"minimum_runtime": 60.0})
+
+
+def test_minimum_run_time_counts_from_the_real_compressor_start():
+    # The controller says "run" at t0 but the pump only starts 40 minutes later (setpoint must first be ~2.8 K above
+    # the return water). The 60 minute minimum run counts from that start, not from the decision (history 4-8 Dec:
+    # runs of 14-40 minutes).
+    c = SmartController()
+    t0 = _t(0)
+    c.step(_inp(t0, room=20.9, freq=0.0, power_w=0.0, settings={"minimum_runtime": 60.0}))     # state "run" (cool room)
+    for m in range(2, 40, 2):
+        c.step(_warm_run_inputs(t0 + timedelta(minutes=m), 0.0))
+    for m in range(40, 100, 2):                                                                   # compressor runs from 40
+        d = c.step(_warm_run_inputs(t0 + timedelta(minutes=m), 40.0))
+        assert not d.coasting, f"coasting too early at {m} min"
+    d = c.step(_warm_run_inputs(t0 + timedelta(minutes=102), 40.0))
+    assert d.coasting
+
+
+def test_minimum_run_time_keeps_the_old_clock_when_the_compressor_never_starts():
+    c = SmartController()
+    t0 = _t(0)
+    c.step(_inp(t0, room=20.9, freq=0.0, power_w=0.0, settings={"minimum_runtime": 60.0}))
+    for m in range(2, 58, 2):
+        assert not c.step(_warm_run_inputs(t0 + timedelta(minutes=m), 0.0)).coasting
+    assert c.step(_warm_run_inputs(t0 + timedelta(minutes=62), 0.0)).coasting
+
+
+def test_energy_meters_and_starts_keep_their_value_when_sensors_are_missing():
+    # right after a restart the first cycle has no sensors yet: the meters must not fall back to 0.0
+    # (Home Assistant counts that as a reset and the return to the real value as consumption)
+    c = SmartController()
+    t = _t(0)
+    c.step(_inp(t - timedelta(minutes=10), freq=0.0, power_w=0.0))
+    for freq, w in [(40, 900.0)] * 5 + [(0, 0.0)] * 2:
+        d = c.step(_inp(t, freq=freq, power_w=w, flow_lh=900.0, flow=34.0, ret=29.0))
+        t += timedelta(minutes=2)
+    assert d.energy_electric_kwh > 0 and d.energy_thermal_kwh > 0 and d.starts_today == 1
+    missing = c.step(_inp(t, room=None))
+    assert missing.sensor_problem
+    assert missing.energy_electric_kwh == d.energy_electric_kwh
+    assert missing.energy_thermal_kwh == d.energy_thermal_kwh
+    assert missing.starts_today == 1
+    # the same after a restart: state restored, first cycle without sensors
+    c2 = SmartController()
+    c2.import_state(c.export_state())
+    first = c2.step(_inp(t + timedelta(minutes=1), room=None))
+    assert first.energy_electric_kwh == d.energy_electric_kwh and first.energy_thermal_kwh == d.energy_thermal_kwh
+    assert first.starts_today == 1

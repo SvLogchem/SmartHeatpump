@@ -244,6 +244,7 @@ class SmartController:
         self._prev_s: float | None = None
         self._heat_state: str | None = None
         self._heat_since: datetime | None = None
+        self._run_clock_set = False   # the run clock restarted at the real compressor start of this run state
         self._last_on: datetime | None = None
         self._last_off: datetime | None = None
         self._last_switch: str | None = None
@@ -440,6 +441,11 @@ class SmartController:
         self._last_step = now
         d = Decision()
         d.shadow = not inp.regeling_actief   # first of all: every exit below (also "sensor missing") must respect it
+        # The running totals keep their real value in every decision. Without this the early exit below (sensors not
+        # there yet right after a restart) published 0.0 for ~2 minutes: Home Assistant reads that as a meter reset
+        # and then counts the return to e.g. 1455 kWh as consumption (a huge bar in the daily statistics).
+        d.energy_thermal_kwh, d.energy_electric_kwh = round(self.energy_th, 3), round(self.energy_el, 3)
+        d.starts_today = self.today["starts"]
 
         program_now = self._program(now, s)
         d.program = program_now
@@ -852,12 +858,18 @@ class SmartController:
         if boost is not None:       # a persistent shortfall beats price and planned coasting (never summer/window/grid)
             want_coast = bool(self.summer or window_active or grid_block)
         want = "coast" if want_coast else "run"
+        # The minimum run time protects the compressor, so it counts from the moment the compressor really starts:
+        # the pump only starts once the setpoint is ~2.8 K above the return water, often 25-50 minutes after the
+        # controller switched to "run". Counted from the decision, runs lasted only 14-40 minutes (history 4-8 Dec).
+        # A run in which the compressor never starts keeps the old clock (from the decision).
+        if self._heat_state == "run" and heating and not self._run_clock_set:
+            self._heat_since, self._run_clock_set = now, True
         if self._heat_state is None:
-            self._heat_state, self._heat_since = want, now
+            self._heat_state, self._heat_since, self._run_clock_set = want, now, bool(heating)
         elif want != self._heat_state:
             need = s["minimum_runtime"] if self._heat_state == "run" else s["minimum_stilstand"]
             if emergency or now - self._heat_since >= timedelta(minutes=need):
-                self._heat_state, self._heat_since = want, now
+                self._heat_state, self._heat_since, self._run_clock_set = want, now, bool(heating)
         d.coasting = self._heat_state == "coast"
 
         # ---- heating-curve trim: learn the lasting (6 h average) room error, not the planned transients
