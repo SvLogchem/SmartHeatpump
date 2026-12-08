@@ -159,6 +159,12 @@ Tabs: **Overview** (status, switches, what the control is doing, rooms, performa
 - Price forecasts are recognised from the shape of the attributes; check the attributes of *Calculated Setpoint* to see whether a forecast is used.
 - Tested with a simulated house and a simulated Home Assistant environment (see `tests/`); the setup wizard, repairs and dashboard have not been run in a real installation yet. Please report anything odd.
 
+## Changelog (v2.18.5)
+
+- After a restart of Home Assistant or the integration, `sensor.slimme_wp_energie_thermisch` and `_elektrisch` showed 0.0 for about 2 minutes (and `sensor.slimme_wp_starts_vandaag` showed 0): the first control cycle does not have all sensors yet and returned an empty result. For a meter that only counts up, Home Assistant can read that as a reset and count the return to, say, 1455 kWh as consumption. In the statistics, and so in the graph *Thermal energy per day*, that could give a huge bar on the day of a restart (not checked in a real installation). The meters now keep their real value in every result. Bars that are already too high stay in the statistics; Home Assistant offers ways to correct that under *Developer tools > Statistics* (not tested).
+- The minimum run time now counts from the moment the compressor really starts. The pump only starts once the setpoint is about 2.8 K above the return temperature, often 25 to 50 minutes after the controller decided to run. Because the clock started at the decision, 9 of the 19 runs in the history of 4 to 8 December lasted only 14 to 44 minutes, even with *Minimum Run Time* at 60. A run in which the compressor never starts keeps the old clock. Expect fewer starts, and a little more heat while the room is already warm enough.
+- Tests: three new ones (two of them fail on the old code).
+
 ## Changelog (v2.18.4)
 
 - New sensors `sensor.slimme_wp_thermisch_dag`, `_week` and `_maand` (kWh of heat the pump gave to the water, next to the electric use). The integration already kept this count but only showed the total. In the generated dashboard, *Heat pump costs* has three more tiles and the graph *Thermal energy per day (kWh)* (30 days, based on `sensor.slimme_wp_energie_thermisch`).
