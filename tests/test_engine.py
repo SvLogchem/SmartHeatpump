@@ -843,7 +843,7 @@ def test_full_state_survives_restart_including_defrosts_and_ice_warning():
         defr = (i % 90) in (50, 51, 52, 53)
         run = (i % 240) < 200
         out = 3 + 3 * math.sin(i / 200)
-        c.step(_inp(now, room=room, outside=out, flow=18 if defr else 31, ret=17 if defr else 26, floor=24.0,
+        c.step(_inp(now, room=room, outside=out, flow=12 if defr else 31, ret=17 if defr else 26, floor=24.0,   # real defrosts: supply well below return
                     freq=45.0 if run else 0.0, power_w=1100 if run else 0, price_now=0.2,
                     coil_temp=(14 if defr else -6) if run else out, unit_outside=out))
         room = min(22.5, max(19, room + (0.004 if run else -0.003)))
@@ -1688,3 +1688,100 @@ def test_energy_meters_and_starts_keep_their_value_when_sensors_are_missing():
     first = c2.step(_inp(t + timedelta(minutes=1), room=None))
     assert first.energy_electric_kwh == d.energy_electric_kwh and first.energy_thermal_kwh == d.energy_thermal_kwh
     assert first.starts_today == 1
+
+
+# ---------------------------------------------------------------- v2.18.6: ice alarm from coil jumps that are no defrost
+def _coil_jump(tr, start, pre, peak, *, water, heating=True):
+    """Like _coil_series, but the tracker also hears whether the supply water dropped far below the return."""
+    t = start
+    for i in range(12):
+        tr.note_water(t, False); tr.update(t, pre + 0.1 * (i % 2), heating); t += timedelta(minutes=1)
+    seen = []
+    for v in (pre + 0.4 * (peak - pre), peak, pre + 0.7 * (peak - pre), pre + 0.2 * (peak - pre), pre):
+        tr.note_water(t, water); seen.append(tr.update(t, v, heating)); t += timedelta(seconds=30)
+    for _ in range(8):
+        tr.note_water(t, False); tr.update(t, pre, heating); t += timedelta(minutes=1)
+    return t, seen
+
+
+def test_coil_jump_without_water_reversal_is_no_defrost_and_gives_no_ice_alarm():
+    # history 4-8 Dec 2026: compressor stops and fan speed changes moved the coil by 7-10 K (peaks 4.5-9.6 degC) while
+    # the supply stayed above the return. Seven such "weak defrosts" kept the ice alarm on for days.
+    from engine.coil import CoilTracker
+    from engine.icing import IcingMonitor
+    tr, ic = CoilTracker(), IcingMonitor()
+    t = _t(0)
+    for peak in (4.5, 8.0, 9.6):
+        t, seen = _coil_jump(tr, t, -2.0, peak, water=False)
+        assert not any(seen)
+    assert tr.n == 0 and tr.weak_streak == 0 and tr.ignored == 3 and tr.last_peak is None
+    ic.update(t, cop=4.0, heating=True, settling=False, defrost=False, unit_diff=None, outside=6.0, freq_running=True,
+              last_end=None, last_interval=None, mean_interval=None, n_defrosts=0, since_last_min=None,
+              coil_weak_streak=tr.weak_streak, coil_cold=tr.cold)
+    assert ic.level == "ok"
+
+
+def test_weak_defrost_with_water_reversal_still_raises_the_ice_alarm():
+    # a real but ineffective defrost (coil peak 1-3 degC, supply far below the return) must still count
+    from engine.coil import CoilTracker
+    from engine.icing import IcingMonitor
+    tr, ic = CoilTracker(), IcingMonitor()
+    t = _t(0)
+    for peak in (1.3, 2.0):
+        t, seen = _coil_jump(tr, t, -20.0, peak, water=True)
+        assert seen[0] is True
+    assert tr.weak_streak == 2 and tr.ignored == 0
+    ic.update(t, cop=0.0, heating=False, settling=False, defrost=False, unit_diff=None, outside=3.0, freq_running=True,
+              last_end=None, last_interval=None, mean_interval=None, n_defrosts=0, since_last_min=None,
+              coil_weak_streak=tr.weak_streak, coil_cold=tr.cold)
+    assert ic.level == "ijs"
+
+
+def test_hot_coil_counts_as_defrost_even_when_the_water_was_missed():
+    # the water is sampled every 2 minutes and can miss a short defrost; a coil of 15 degC or more is conclusive
+    from engine.coil import CoilTracker
+    tr = CoilTracker()
+    _, seen = _coil_jump(tr, _t(0), -6.0, 30.0, water=False)
+    assert any(seen) and tr.n == 1 and tr.last_peak == pytest.approx(30.0) and tr.weak_streak == 0     # from the hot sample on
+
+
+def test_weak_defrost_streak_expires_and_an_unknown_age_streak_is_dropped():
+    from engine.coil import CoilTracker
+    tr = CoilTracker()
+    t = _t(0)
+    for peak in (1.3, 2.0):
+        t, _ = _coil_jump(tr, t, -20.0, peak, water=True)
+    assert tr.weak_streak == 2
+    saved = tr.to_dict()
+    again = CoilTracker(); again.from_dict(saved)
+    again.update(t + timedelta(hours=1), -5.0, True)
+    assert again.weak_streak == 2                                  # recent: keeps counting
+    again.update(t + timedelta(hours=7), -5.0, True)
+    assert again.weak_streak == 0                                  # older than 6 hours: gone
+    old = CoilTracker(); old.from_dict({"weak": 3, "n": 9, "peak_ref": 30.0})    # stored by v2.18.5 or older: no age
+    old.update(t, -5.0, True)
+    assert old.weak_streak == 0
+
+
+def test_controller_ignores_coil_jumps_without_water_reversal_and_keeps_the_ice_level_ok():
+    c = SmartController()
+    t0 = datetime(2026, 12, 5, 12, 0, tzinfo=TZ)
+    seen_defrost = False
+    for i in range(240):                                           # 8 hours of 2 minute cycles, compressor running
+        now = t0 + timedelta(minutes=2 * i)
+        jump = (i % 20) in (10, 11)                                # every 40 minutes the coil jumps 8 K (fan / stop)
+        d = c.step(_inp(now, room=20.4, outside=6.0, flow=30.0, ret=25.0, freq=45.0, power_w=1000.0,
+                        coil_temp=8.0 if jump else 0.3, unit_outside=6.0))
+        seen_defrost = seen_defrost or d.defrost
+    assert not seen_defrost and c.coil.n == 0 and c.coil.weak_streak == 0 and c.coil.ignored >= 10
+    assert c.ice.level == "ok" and d.ice_level == "ok"
+    # the same jumps with the supply far below the return are real (weak) defrosts
+    c2 = SmartController()
+    seen_defrost = False
+    for i in range(240):
+        now = t0 + timedelta(minutes=2 * i)
+        jump = (i % 20) in (10, 11)
+        d = c2.step(_inp(now, room=20.4, outside=6.0, flow=14.0 if jump else 30.0, ret=25.0, freq=45.0, power_w=1000.0,
+                         coil_temp=8.0 if jump else 0.3, unit_outside=6.0))
+        seen_defrost = seen_defrost or d.defrost
+    assert seen_defrost and c2.coil.n >= 5 and c2.coil.weak_streak >= 2
