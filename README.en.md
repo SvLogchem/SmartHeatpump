@@ -159,6 +159,13 @@ Tabs: **Overview** (status, switches, what the control is doing, rooms, performa
 - Price forecasts are recognised from the shape of the attributes; check the attributes of *Calculated Setpoint* to see whether a forecast is used.
 - Tested with a simulated house and a simulated Home Assistant environment (see `tests/`); the setup wizard, repairs and dashboard have not been run in a real installation yet. Please report anything odd.
 
+## Changelog (v2.18.6)
+
+- The integration reported "possible icing" for days while the history of 4 to 8 December had not a single real defrost. The coil tracker counted every jump of 6 K or more in the coil temperature as a defrost. That also happens when the coil warms to the air temperature as the compressor stops and when a fan changes speed (peaks of 4.5 to 9.6 degC). Two such "weak defrosts" in a row count as ice, and that series was only cleared by a real, good defrost, which does not happen in mild weather.
+- A real defrost reverses the pump: the supply then falls far below the return (5 to 10 K in 76 of 76 defrosts in the history of 25 to 29 November; at most 0.3 K at a normal compressor stop). A coil jump now only counts as a defrost when the supply fell at least 1 K below the return, or when the coil reaches 15 degC. Without that confirmation the jump is ignored: no ice signal, no defrost count and no "defrosting" in the status. A real but weak defrost (coil peak below 15 degC with reversed water) still counts, so the alarm keeps working for real ice. Without supply and return sensors the coil alone decides, as before.
+- A series of weak defrosts expires after 6 hours. A series stored by an earlier version (without a time) is cleared in the first control cycle after the update, so the current false alarm goes away.
+- Tests: five new ones; an existing test simulated a defrost without the water reversing and was changed to the real pattern.
+
 ## Changelog (v2.18.5)
 
 - After a restart of Home Assistant or the integration, `sensor.slimme_wp_energie_thermisch` and `_elektrisch` showed 0.0 for about 2 minutes (and `sensor.slimme_wp_starts_vandaag` showed 0): the first control cycle does not have all sensors yet and returned an empty result. For a meter that only counts up, Home Assistant can read that as a reset and count the return to, say, 1455 kWh as consumption. In the statistics, and so in the graph *Thermal energy per day*, that could give a huge bar on the day of a restart (not checked in a real installation). The meters now keep their real value in every result. Bars that are already too high stay in the statistics; Home Assistant offers ways to correct that under *Developer tools > Statistics* (not tested).

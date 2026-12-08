@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from .dhw import DhwController
 from .model import HouseModel
 from .defrost import DefrostLearner
-from .coil import CoilTracker
+from .coil import WATER_DROP, CoilTracker
 from .usage import UsageStats
 from .icing import IcingMonitor
 from .modulation import ModulationLearner
@@ -510,6 +510,10 @@ class SmartController:
         heating = self._heating(inp, s["min_freq"], s["pomp_min_vermogen"])
         # the coil changes by ~1 K/s during a defrost: feed every change seen since the last cycle so the peak is the
         # real maximum, not whatever the 2-minute poll happened to catch
+        # a coil jump is only a defrost when the water reversed too (a compressor stop or a fan speed change also moves
+        # the coil by several K): tell the tracker what the water did this cycle
+        self.coil.note_water(now, (inp.flow - inp.ret < -WATER_DROP) if inp.flow is not None and inp.ret is not None
+                             else None)
         for ts_, v_ in sorted(inp.coil_samples, key=lambda x: x[0]):
             if ts_ < now:
                 self.coil.update(ts_, v_, self._last_heating)
