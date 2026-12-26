@@ -5,8 +5,10 @@ The heat pump decides its own frequency from the gap between the setpoint it is 
 the return temperature: a large gap means high frequency, a gap near zero means the
 compressor idles down or stops. We cannot command the frequency, but we can choose the gap.
 Observations are binned by gap (0.5 K); for every bin we keep exponentially weighted
-averages of "was the compressor running" and its frequency. The *floor* is the smallest gap
-that was seen to keep the compressor running.
+averages of "did the compressor keep running" and its frequency. The *floor* is the smallest gap
+that was seen to keep the compressor running. Only a running compressor and the moment it stops
+are evidence: standing still says nothing, because a pump starts at a much larger gap than the
+one at which it stops.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ MIN_N = 8          # samples before a bin is trusted
 RUN_OK = 0.8       # fraction of samples that must show a running compressor
 ALPHA = 0.05       # weight of a new sample
 FREQ_SANE = 150.0  # readings above this are sensor glitches, not a compressor frequency
+STATE_VERSION = 2  # 2: standstill no longer counts as "stops at this gap"
 REACH_HZ = 1.0     # a row within this many Hz of the maximum counts as "maximum reached"
 SLOPE_MIN, SLOPE_MAX = 3.0, 25.0   # Hz per K used to extrapolate a table that has not reached the maximum yet
 EXTRAPOLATE_K = 3.0                # never extrapolate further than this beyond the last measured gap
@@ -161,12 +164,21 @@ class ModulationLearner:
         out = {str(k): [round(x, 4) for x in v] for k, v in self.bins.items()}
         if self.peak > 0:
             out["_range"] = [round(self.peak, 1), round(self.lowest, 1)]
+        if out:
+            out["_version"] = STATE_VERSION
         return out
 
     def from_dict(self, d: dict) -> None:
         self.bins = {}
         self.peak = self.lowest = 0.0
+        version = 1
+        try:
+            version = int((d or {}).get("_version", 1))
+        except (TypeError, ValueError):
+            pass
         for k, v in (d or {}).items():
+            if k == "_version":
+                continue
             if k == "_range":
                 try:
                     self.peak, self.lowest = float(v[0]), float(v[1])
@@ -174,4 +186,10 @@ class ModulationLearner:
                     pass
                 continue
             n, run, fr, kw = (float(x) for x in v)
+            if version < 2 and run < RUN_OK and n >= MIN_N:
+                # Older versions counted every minute of standstill as "stops at this gap". The frequency was only stored
+                # while running, so it stays valid; the share is learned again (a real stop corrects it within minutes).
+                if fr <= 0:
+                    continue
+                n, run = float(MIN_N), RUN_OK
             self.bins[int(k)] = [n, run, fr, kw]

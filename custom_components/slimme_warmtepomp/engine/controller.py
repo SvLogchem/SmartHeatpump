@@ -32,6 +32,11 @@ START_GAP = 2.8        # default of "pomp_start_verschil": K above the measured 
 COAST_GAP_MIN = 2.5
 SEVERE_K = 0.8       # K below the comfort band from which the frequency limit is lifted
 SETTLE_MIN = 8.0     # minutes of steady frequency and gap before the frequency table learns
+SOFT_GAP = -1.0        # gap (K, setpoint minus water) for soft running while nothing is learned yet: the pump slows down but runs on
+FLOOR_EXTRA = 1.5      # K the measured floor may be above the level the room needs before a slow run is no longer extended
+PI_SOFT_MAX = 2.0      # K the integrator may build up while the pump runs at its slowest speed
+SOFT_TRY_MIN = 120.0   # minutes at the slowest speed before the controller concludes that it is too little
+START_MIN = 5.0        # minutes after a start in which the setpoint stays at the water temperature: never brake a starting pump
 COAST_GAP = 3.0        # default of "pomp_stop_verschil": K below the measured water temperature while coasting, so the compressor really stops
 KI_UP, KI_DOWN, PI_MAX = 1.0, 0.5, 6.0   # a persistent shortfall is corrected quickly and over a wide range
 TRIM_RATE, TRIM_TAU_H, TRIM_BIN, TRIM_MIN, TRIM_MAX = 0.35, 4.0, 3.0, -4.0, 6.0   # curve trim: K per hour per K of lasting error, averaging time h, bin width K, limits K
@@ -259,6 +264,10 @@ class SmartController:
         self._grid_lock_until: datetime | None = None
         self._was_heating: bool | None = None
         self._stopped_at: datetime | None = None
+        self._comp_on: datetime | None = None      # last real compressor start (a dip of less than 2 minutes is no new start)
+        self._x_prev: float | None = None          # water temperature of the previous cycle
+        self._soft_lim = False                     # the previous cycle held the setpoint for soft running
+        self._push = False                         # the slowest speed turned out too little: follow the heating curve again
         self._tgt_value: float | None = None
         self._defrost_until: datetime | None = None
         self._unit_diff: float | None = None
@@ -580,9 +589,17 @@ class SmartController:
         steady = (gap_now is not None and th_l - self._lw[0][0] >= SETTLE_MIN - 1.0 and len(self._lw) >= 3
                   and all(x[1] is not None and abs(x[1] - gap_now) <= 0.5 for x in self._lw)
                   and (inp.freq is None or all(x[2] is not None and abs(x[2] - inp.freq) <= 3.0 for x in self._lw)))
-        if (steady and inp.hvac_on and not settling and not self.dhw.active and not window_active
-                and inp.switch_state != "off" and inp.learning_enabled):
-            self.mod.observe(gap_now, d.heating, inp.freq, d.thermal_kw or None)
+        # A compressor that stands still says nothing about the gap it would have kept running at: it only starts at
+        # +2.5 K but keeps running down to -2 K. Counting standstill made every small gap look like "stops here", so
+        # soft running used +3 K (= 60 Hz) instead of -1.5 K (= 30 Hz). Only a running compressor and the moment it
+        # stops are evidence.
+        if (inp.hvac_on and not settling and not self.dhw.active and not window_active
+                and inp.switch_state != "off" and inp.learning_enabled and gap_now is not None):
+            if steady and d.heating:
+                self.mod.observe(gap_now, True, inp.freq, d.thermal_kw or None)
+            elif self._was_heating and not heating:
+                for _ in range(3):
+                    self.mod.observe(gap_now, False, None, None)
 
         # ---- daily statistics: COP and compressor starts per day
         key = now.date().isoformat()
@@ -597,6 +614,9 @@ class SmartController:
         if heating and self._was_heating is False and (
                 self._stopped_at is None or now - self._stopped_at >= timedelta(minutes=2)):
             self.today["starts"] += 1
+        if heating and not self._was_heating and (
+                self._comp_on is None or self._stopped_at is None or now - self._stopped_at >= timedelta(minutes=2)):
+            self._comp_on = now
         self._was_heating = heating
         d.starts_today = self.today["starts"]
         d.cop_today = _day_cop(self.today)
@@ -846,6 +866,12 @@ class SmartController:
         # for hours against a setpoint of 20.0, because the model thought the floor was warm enough) keeps heating
         below_band = tr < sp_now - s["tolerantie_laag"]
         plan_coast = pl.coast_now and not below_band
+        # A pump that can run on slowly heats until the room is at its target, not just back inside the band: stopping at
+        # the lower edge means the next start a few hours later. Only without price control, because then coasting pays.
+        slow_run = (heating and mode == "retour" and inp.modulation_enabled and (self.mod.floor() or 0.0) <= -0.5
+                    and tr < sp_now and not (floor_gap is not None and floor_gap < -FLOOR_EXTRA))
+        if slow_run and not (price_enabled and inp.price_now is not None):
+            plan_coast = False
         # A room that is warm because the slab still gives off heat must not make the floor cool far below what the
         # room needs: the pump would then have to recharge it hard (and the room undershoots). While the floor is
         # clearly below its equilibrium the pump keeps running softly (minimum frequency) instead of coasting.
@@ -872,7 +898,11 @@ class SmartController:
             self._heat_state, self._heat_since, self._run_clock_set = want, now, bool(heating)
         elif want != self._heat_state:
             need = s["minimum_runtime"] if self._heat_state == "run" else s["minimum_stilstand"]
-            if emergency or now - self._heat_since >= timedelta(minutes=need):
+            since = self._heat_since
+            if (self._heat_state == "run" and heating and self._comp_on is not None
+                    and not (window_active or grid_block or self.summer)):
+                since = max(since, self._comp_on)       # a second start within the same "run" period has its own clock
+            if emergency or now - since >= timedelta(minutes=need):
                 self._heat_state, self._heat_since, self._run_clock_set = want, now, bool(heating)
         d.coasting = self._heat_state == "coast"
 
@@ -909,7 +939,9 @@ class SmartController:
                 ki = KI_DOWN
             else:
                 ki = KI
-            self.pi_i = _clamp(self.pi_i + ki * e_main * dt_h, -2.0, PI_MAX)
+            # while running softly the setpoint does not follow the curve: limit the wind-up
+            if not (self._soft_lim and e_main > 0 and self.pi_i >= PI_SOFT_MAX):
+                self.pi_i = _clamp(self.pi_i + ki * e_main * dt_h, -2.0, PI_MAX)
             if abs(e_main) < 0.1:
                 self.pi_i *= 1.0 - min(1.0, 0.2 * dt_h)
             delta = min(pl.delta_now, s["stille_boost_max"]) if in_quiet else pl.delta_now
@@ -957,9 +989,8 @@ class SmartController:
                     fb = min(fb, s["max_freq_stil"])
                 gap = max(start_gap, self.mod.gap_cap(fb) or s["pomp_stop_verschil"])
                 raw, d.freq_limited = max(raw, x_meas + gap), False
-            elif boost == "hold":
-                fl = self.mod.floor()
-                raw = x_meas + ((fl + s["modulatie_marge"]) if fl is not None else -1.0)
+            elif boost == "hold" and not (self._push or severe):     # too cold for the slowest speed: follow the heating curve
+                raw = x_meas + (self._soft_gap(s) + s["modulatie_marge"] if self.mod.floor() is not None else -1.0)
             raw = _clamp(raw, s["min_setpoint"], s_max)
             if self._prev_s is not None and dt_h > 0:
                 lim = max(0.5, 12.0 * dt_h)
@@ -978,6 +1009,65 @@ class SmartController:
             self._q_acc, self._q_last = 0.0, now
         else:
             d.setpoint = self._quantize(raw, max(inp.setpoint_step, 0.1), inp.target_current, dt_h, now)
+
+        # ---- minimum run and standstill time of the compressor itself. The run/coast decision above has its own clock, but
+        # a compressor also stops and starts because the setpoint moves while the controller stays on "run": a cold room
+        # pushes the setpoint 2.8 K above the water until the pump starts, then the setpoint falls back to the heating
+        # curve and the pump stops again (history 26 Dec: runs of 13-25 minutes, 10-13 minutes apart).
+        #
+        # Between -0.5 and -1.5 K (setpoint minus water) the pump slows down to its minimum frequency and keeps running.
+        # That is where the setpoint stays while the compressor must run on and as long as that gives enough heat: long
+        # runs at 30 Hz instead of short ones at 60 Hz.
+        run_hold = stop_hold = False
+        free = not d.coasting and x_meas is not None and not (self.summer or window_active or grid_block)
+        if free and heating:
+            step = max(inp.setpoint_step, 0.1)
+            g = self._soft_gap(s) if mode == "retour" else SOFT_GAP
+            rise = _clamp(x_meas - self._x_prev, 0.0, 0.5) if self._x_prev is not None else 0.0
+            if self._comp_on is not None and now - self._comp_on < timedelta(minutes=START_MIN):
+                g = max(g, -0.3)
+            soft_sp = min(max(math.ceil((x_meas + rise + g) / step - 1e-9),
+                              round((x_meas + g + s["modulatie_marge"]) / step)) * step,
+                          math.floor(s_max / step) * step)
+            cur = inp.target_current
+            if cur is not None and x_meas + rise + g <= cur <= x_meas + min(g + 1.2 * step, -0.3) and cur <= s_max:
+                soft_sp = cur           # still in the right range: leave the setpoint alone
+            soft_sp = max(soft_sp, s["min_setpoint"])
+            soft_ok = mode == "retour" and inp.modulation_enabled
+            must_run = self._comp_on is not None and now - self._comp_on < timedelta(minutes=s["minimum_runtime"])
+            # below target and the floor not yet at the level the room needs: stopping now only means starting again soon
+            wanted = soft_ok and (below_band or slow_run)
+            if (must_run or wanted) and not over and d.setpoint < soft_sp:
+                d.setpoint, run_hold = soft_sp, must_run
+                d.soft = soft_ok
+            # Cold weather: two hours at the slowest speed and the room is still too cold, does not recover and the heating
+            # curve asks for warmer water. Then the slowest speed is too little; go faster until the room is back.
+            if self._push:
+                self._push = tr < sp_now - 0.1
+            elif (self._comp_on is not None and now - self._comp_on >= timedelta(minutes=SOFT_TRY_MIN)
+                  and tr < sp_now - s["tolerantie_laag"] - (0.3 if in_quiet else 0.0)
+                  and raw > x_meas + 0.5 and self._tr_rate < 0.1):
+                self._push = True
+            # The slowest speed is a preference, not a limit: "zacht draaien" keeps the pump there as long as that is enough,
+            # the maximum frequency settings stay the limit for when it is not.
+            slowest = soft_ok and (self.mod.floor() or 0.0) <= -0.5       # this pump runs on with the setpoint below the water
+            if slowest and not severe and not self._push and (boost != "boost" or in_quiet) and d.setpoint > soft_sp:
+                d.setpoint, d.soft, d.freq_limited = soft_sp, True, True
+        else:
+            self._push = False
+        if (free and not heating and self._stopped_at is not None and tr >= s["min_kamertemp"]
+                and now - self._stopped_at < timedelta(minutes=s["minimum_stilstand"])):
+            # a setpoint that is not above the water never starts the compressor
+            step = max(inp.setpoint_step, 0.1)
+            hi = max(math.floor(x_meas / step + 1e-9) * step, s["min_setpoint"])
+            if d.setpoint > hi:
+                d.setpoint, stop_hold = hi, True
+        self._soft_lim = bool(free and heating and d.soft and d.freq_limited)
+        self._x_prev = x_meas
+        if run_hold:
+            d.reason = "minimale_draaitijd"
+        elif stop_hold:
+            d.reason = "minimale_stilstand"
 
         # ---- hard on/off with compressor protection
         sw = inp.switch_state
@@ -1176,6 +1266,12 @@ class SmartController:
         for to in (-5, 0, 5, 10, 15):
             out[str(to)] = round(self.model.floor_equilibrium(s["setpoint_dag"], to, 0.0), 1)
         return out
+
+    def _soft_gap(self, s: dict) -> float:
+        """Smallest gap (K, setpoint minus return water) at which the compressor keeps running, never closer than 0.5 K
+        to the gap that stops it ("pomp_stop_verschil" is that gap plus 1 K)."""
+        fl = self.mod.floor()
+        return SOFT_GAP if fl is None else max(fl, 1.5 - s["pomp_stop_verschil"])
 
     def _soft_running(self, raw: float, inp: Inputs, s: dict, now: datetime, e: float,
                       delta_now: float, tr: float, sp_now: float, in_quiet: bool):
