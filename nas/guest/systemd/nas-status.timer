@@ -1,0 +1,9 @@
+[Unit]
+Description=Elke 5 minuten de NAS-status versturen
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

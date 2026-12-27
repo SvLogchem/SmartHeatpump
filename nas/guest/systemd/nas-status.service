@@ -1,0 +1,8 @@
+[Unit]
+Description=NAS-status naar Home Assistant (MQTT)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nas-status

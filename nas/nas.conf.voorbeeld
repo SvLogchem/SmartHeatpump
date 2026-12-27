@@ -1,0 +1,29 @@
+# Antwoorden voor ./install.sh nas.conf. Kopieer naar nas.conf en doe: chmod 600 nas.conf
+# Regels die je weglaat, worden alsnog gevraagd. Leeg ("") betekent: niet gebruiken.
+VM_ID=120
+VM_NAAM=nas
+GEHEUGEN_MB=8192
+#KERNEN=4
+OPSLAG=local-lvm
+
+# Eigen fysieke schijf (moet leeg zijn) ...
+DATA_SCHIJF=""
+# ... of anders een virtuele schijf
+DATA_OPSLAG=local-lvm
+DATA_GB=500
+
+BACKUP_SCHIJF=""
+
+#BRUG=vmbr0
+IP_ADRES=192.168.1.50/24
+GATEWAY=192.168.1.1
+#TIJDZONE=Europe/Amsterdam
+
+NAS_GEBRUIKER=nas
+#NAS_WACHTWOORD=''        # liever weglaten: dan wordt het gevraagd
+#SSH_SLEUTELS=/root/.ssh/authorized_keys
+
+MQTT_HOST=""
+#MQTT_POORT=1883
+#MQTT_GEBRUIKER=''
+#MQTT_WACHTWOORD=''

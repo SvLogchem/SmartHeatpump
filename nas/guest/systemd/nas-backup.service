@@ -1,0 +1,9 @@
+[Unit]
+Description=NAS-back-up naar de tweede schijf
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nas-backup
+Nice=10
+IOSchedulingClass=idle

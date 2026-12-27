@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Werkt Immich bij naar de nieuwste release, met het bijbehorende compose-bestand.
+set -Eeuo pipefail
+[[ $EUID -eq 0 ]] || { echo "Gebruik: sudo nas-update"; exit 1; }
+# shellcheck disable=SC1091
+source /etc/nas/nas.conf
+cd /opt/immich
+URL=https://github.com/immich-app/immich/releases/latest/download
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+curl -fsSL -o "$TMP/docker-compose.yml" "$URL/docker-compose.yml"
+curl -fsSL -o "$TMP/env" "$URL/example.env"
+OUD=$(sed -n 's/^IMMICH_VERSION=//p' .env)
+NIEUW=$(sed -n 's/^IMMICH_VERSION=//p' "$TMP/env")
+[[ -n $NIEUW ]] || { echo "Geen versie gevonden in de nieuwe release."; exit 1; }
+
+# Een nieuwe hoofdversie van PostgreSQL kan de bestaande databasemap niet lezen.
+PG_NU=$(cat postgres/PG_VERSION 2>/dev/null || find postgres -maxdepth 3 -name PG_VERSION -exec cat {} \; -quit)
+PG_NIEUW=$(sed -n 's/.*immich-app\/postgres:\([0-9]*\).*/\1/p' "$TMP/docker-compose.yml")
+if [[ -z $PG_NU || $PG_NU != "$PG_NIEUW" ]]; then
+  echo "De nieuwe release gebruikt PostgreSQL $PG_NIEUW, je database is versie ${PG_NU:-onbekend}."
+  echo "Er is niets gewijzigd. Volg eerst de aanwijzingen op https://github.com/immich-app/immich/releases"
+  exit 1
+fi
+if [[ $OUD != "$NIEUW" ]]; then
+  echo "Nieuwe hoofdversie: $OUD -> $NIEUW. Lees eerst https://github.com/immich-app/immich/releases"
+  read -rp "Doorgaan? (ja/nee): " A
+  [[ $A == ja ]] || exit 1
+fi
+if [[ $BACKUP == ja ]]; then nas-backup; else
+  echo "Let op: er is geen back-upschijf ingesteld."
+  docker exec immich_postgres pg_dump --clean --if-exists --dbname=immich --username=postgres | gzip > /srv/nas/systeem/immich-db-voor-update.sql.gz
+fi
+cp "$TMP/docker-compose.yml" docker-compose.yml
+sed -i "s/^IMMICH_VERSION=.*/IMMICH_VERSION=$NIEUW/" .env
+docker compose pull
+docker compose up -d
+docker image prune -f

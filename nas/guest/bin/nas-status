@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Stuurt de toestand van de NAS via MQTT naar Home Assistant (MQTT discovery: de sensoren verschijnen vanzelf).
+# "nas-status --toon" laat alleen zien wat er verstuurd zou worden.
+set -euo pipefail
+# shellcheck disable=SC1091
+source /etc/nas/nas.conf
+ID=nas_$(tr 'A-Z-' 'a-z_' <<< "$VM_NAAM")
+[[ $VM_NAAM == nas ]] && ID=nas
+
+if mountpoint -q /srv/nas; then
+  read -r PROCENT VRIJ < <(df -B1 --output=pcent,avail /srv/nas | awk 'NR==2{sub("%","",$1); print $1, $2}')
+else
+  PROCENT=null VRIJ=null
+fi
+if curl -fs -m 10 http://127.0.0.1:2283/api/server/ping >/dev/null; then IMMICH=ON; else IMMICH=OFF; fi
+KOPIE=$(cat /var/lib/nas/backup.json 2>/dev/null || echo '{}')
+
+TOESTAND=$(jq -nc --argjson p "$PROCENT" --argjson v "$VRIJ" --arg i "$IMMICH" --argjson b "$KOPIE" --arg nu "$(date +%s)" '
+  {schijfgebruik: $p, vrij: $v, immich: $i, backup_laatste: $b.laatste_ok, backup_tekst: ($b.tekst // "Nog geen back-up gemaakt"),
+   schijf: (if $p == null then "ON" else "OFF" end), backup: (if $b.status == "fout" then "ON" else "OFF" end)}')
+
+DISCOVERY=$(jq -nc --arg id "$ID" --arg naam "$VM_NAAM" --arg backup "$BACKUP" '
+  def deel($p; $sleutel; $naam; $extra): {($sleutel): ({p: $p, name: $naam, unique_id: "\($id)_\($sleutel)",
+    default_entity_id: "\($p).\($id)_\($sleutel)", value_template: "{{ value_json.\($sleutel) }}", expire_after: 900} + $extra)};
+  {dev: {ids: [$id], name: "NAS \($naam)", mf: "SmartHeatpump", mdl: "NAS met Immich"},
+   o: {name: "nas-status"}, state_topic: "nas/\($id)/state",
+   cmps: (deel("sensor"; "schijfgebruik"; "Schijfgebruik"; {unit_of_measurement: "%", state_class: "measurement", icon: "mdi:harddisk"})
+     + deel("sensor"; "vrij"; "Vrije ruimte"; {unit_of_measurement: "B", device_class: "data_size", state_class: "measurement", suggested_display_precision: 0})
+     + deel("binary_sensor"; "schijf"; "Gegevensschijf"; {device_class: "problem"})
+     + deel("binary_sensor"; "immich"; "Immich"; {device_class: "connectivity"})
+     + (if $backup == "ja" then
+         deel("binary_sensor"; "backup"; "Back-up"; {device_class: "problem"})
+         + deel("sensor"; "backup_laatste"; "Laatste back-up"; {device_class: "timestamp"})
+         + deel("sensor"; "backup_tekst"; "Back-upmelding"; {icon: "mdi:text"})
+       else {} end))}')
+
+if [[ ${1-} == --toon ]]; then jq . <<< "$DISCOVERY"; jq . <<< "$TOESTAND"; exit 0; fi
+[[ -n $MQTT_HOST ]] || { echo "Geen MQTT_HOST in /etc/nas/nas.conf"; exit 1; }
+
+# Via een configuratiebestand, zodat het wachtwoord niet in de proceslijst staat.
+export XDG_CONFIG_HOME
+XDG_CONFIG_HOME=$(mktemp -d)
+trap 'rm -rf "$XDG_CONFIG_HOME"' EXIT
+{
+  echo "-h $MQTT_HOST"
+  echo "-p ${MQTT_POORT:-1883}"
+  if [[ -n $MQTT_GEBRUIKER ]]; then echo "-u $MQTT_GEBRUIKER"; echo "-P $MQTT_WACHTWOORD"; fi
+} > "$XDG_CONFIG_HOME/mosquitto_pub"
+mosquitto_pub -q 1 -r -t "homeassistant/device/$ID/config" -s <<< "$DISCOVERY"
+mosquitto_pub -q 1 -r -t "nas/$ID/state" -s <<< "$TOESTAND"

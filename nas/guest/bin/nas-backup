@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Momentopname van alle gegevens op de back-upschijf. Ongewijzigde bestanden zijn harde links en kosten geen
+# extra ruimte; elke momentopname is een gewone map die je kunt openen en terugkopiëren.
+set -Eeuo pipefail
+BRON=/srv/nas DOEL=/mnt/backup BEWAREN=14
+STATUS=/var/lib/nas/backup.json
+exec 9>/run/nas-backup.lock
+flock -n 9 || { echo "Er loopt al een back-up."; exit 1; }
+
+meld() { # ok|fout tekst
+  local laatste
+  laatste=$(jq -r '.laatste_ok // empty' "$STATUS" 2>/dev/null || true)
+  if [[ $1 == ok ]]; then laatste=$(date -Is); fi
+  jq -n --arg s "$1" --arg t "$2" --arg l "$laatste" \
+    '{status: $s, tekst: $t, laatste_ok: (if $l == "" then null else $l end)}' > "$STATUS.nieuw"
+  mv "$STATUS.nieuw" "$STATUS"
+  echo "$2"
+}
+trap 'meld fout "Back-up mislukt (regel $LINENO), zie: journalctl -u nas-backup"' ERR
+stop() { trap - ERR; meld fout "$1"; exit 1; }
+
+mountpoint -q "$BRON" || stop "Gegevensschijf is niet gekoppeld"
+mountpoint -q "$DOEL" || mount "$DOEL" || stop "Back-upschijf is niet gekoppeld"
+
+# Eerst de database, dan de bestanden: zo ontbreekt er nooit een foto waar de database naar verwijst.
+docker exec immich_postgres pg_dump --clean --if-exists --dbname=immich --username=postgres | gzip > "$BRON/systeem/immich-db.sql.gz.nieuw"
+mv "$BRON/systeem/immich-db.sql.gz.nieuw" "$BRON/systeem/immich-db.sql.gz"
+cp -p /opt/immich/.env /opt/immich/docker-compose.yml /opt/immich/docker-compose.override.yml "$BRON/systeem/"
+
+mkdir -p "$DOEL/momentopnamen"
+cd "$DOEL/momentopnamen"
+mapfile -t OUD < <(find . -maxdepth 1 -type d -name '20??-??-??_??????' -printf '%f\n' | sort)
+OPTIES=()
+if (( ${#OUD[@]} )); then OPTIES=(--link-dest="$PWD/${OUD[-1]}"); fi
+CODE=0
+rsync -aHAX --delete --exclude=/lost+found "${OPTIES[@]}" "$BRON/" bezig/ || CODE=$?
+# 24 = een bestand verdween tijdens het kopiëren; onschuldig op een draaiende NAS
+[[ $CODE == 0 || $CODE == 24 ]] || stop "Back-up mislukt: rsync-fout $CODE (schijf vol of defect?)"
+NAAM=$(date +%Y-%m-%d_%H%M%S)
+mv bezig "$NAAM"
+sync -f .
+OUD+=("$NAAM")
+while (( ${#OUD[@]} > BEWAREN )); do
+  rm -rf -- "./${OUD[0]}"
+  OUD=("${OUD[@]:1}")
+done
+meld ok "Back-up gelukt: $NAAM"
